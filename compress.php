@@ -1,0 +1,137 @@
+<?php
+
+declare(strict_types=1);
+
+require_once __DIR__ . '/src/UploadConfig.php';
+require_once __DIR__ . '/src/TempStorage.php';
+require_once __DIR__ . '/src/PdfCompressor.php';
+
+header('Content-Type: application/json; charset=utf-8');
+header('X-Content-Type-Options: nosniff');
+header('Cache-Control: no-store');
+
+function jsonError(string $message, int $statusCode = 400): never
+{
+    http_response_code($statusCode);
+    echo json_encode([
+        'success' => false,
+        'error' => $message,
+    ], JSON_THROW_ON_ERROR);
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    jsonError('Method not allowed. Use POST.', 405);
+}
+
+@set_time_limit(120);
+
+$maxUploadBytes = UploadConfig::getEffectiveMaxUploadBytes();
+$postMaxBytes = UploadConfig::parseIniSize((string) ini_get('post_max_size'));
+$contentLength = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
+
+if (empty($_FILES) && empty($_POST) && $contentLength > 0 && $postMaxBytes > 0 && $contentLength > $postMaxBytes) {
+    jsonError(sprintf(
+        'Uploaded file exceeds the server upload limit (%s).',
+        UploadConfig::formatBytes($maxUploadBytes)
+    ), 413);
+}
+
+if (!isset($_FILES['pdf']) || !is_array($_FILES['pdf'])) {
+    jsonError('No PDF file was uploaded.');
+}
+
+$file = $_FILES['pdf'];
+$uploadError = (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE);
+
+if ($uploadError !== UPLOAD_ERR_OK) {
+    $errorMsg = match ($uploadError) {
+        UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE => sprintf(
+            'File is too large. Maximum allowed upload size is %s.',
+            UploadConfig::formatBytes($maxUploadBytes)
+        ),
+        UPLOAD_ERR_PARTIAL => 'File upload was interrupted. Please try again.',
+        UPLOAD_ERR_NO_FILE => 'Please select a PDF file to compress.',
+        UPLOAD_ERR_NO_TMP_DIR => 'Server error: missing temporary upload directory.',
+        UPLOAD_ERR_CANT_WRITE => 'Server error: failed to write uploaded file.',
+        default => 'File upload failed. Please try again.',
+    };
+    jsonError($errorMsg, $uploadError === UPLOAD_ERR_INI_SIZE || $uploadError === UPLOAD_ERR_FORM_SIZE ? 413 : 400);
+}
+
+$tmpUploadPath = (string) ($file['tmp_name'] ?? '');
+if ($tmpUploadPath === '' || !is_uploaded_file($tmpUploadPath)) {
+    jsonError('Invalid file upload.');
+}
+
+$uploadedSize = (int) ($file['size'] ?? 0);
+if ($uploadedSize <= 0) {
+    jsonError('The uploaded file is empty.');
+}
+
+if ($uploadedSize > $maxUploadBytes) {
+    jsonError(sprintf(
+        'File exceeds maximum upload limit of %s.',
+        UploadConfig::formatBytes($maxUploadBytes)
+    ), 413);
+}
+
+$rawTargetKb = trim((string) ($_POST['target_kb'] ?? ''));
+if ($rawTargetKb === '' || !ctype_digit($rawTargetKb)) {
+    jsonError('Please enter a valid whole-number target size in KB (e.g. 499).');
+}
+
+$targetKb = (int) $rawTargetKb;
+if ($targetKb < UploadConfig::MIN_TARGET_KB || $targetKb > UploadConfig::MAX_TARGET_KB) {
+    jsonError(sprintf(
+        'Target size must be between %d KB and %s KB.',
+        UploadConfig::MIN_TARGET_KB,
+        number_format(UploadConfig::MAX_TARGET_KB)
+    ));
+}
+
+if (PdfCompressor::getGhostscriptVersion() === null) {
+    jsonError('Ghostscript is not installed or not accessible on this server.', 500);
+}
+
+$targetBytes = $targetKb * 1024;
+$storage = new TempStorage();
+$storage->cleanupExpired();
+$workDir = $storage->createWorkDir();
+
+try {
+    $inputPath = $workDir . DIRECTORY_SEPARATOR . 'input.pdf';
+    if (!move_uploaded_file($tmpUploadPath, $inputPath)) {
+        throw new RuntimeException('Failed to move uploaded file into isolated workspace.');
+    }
+
+    $compressor = new PdfCompressor();
+    $result = $compressor->compressToTarget($inputPath, $targetBytes, $workDir);
+
+    $originalFilename = (string) ($file['name'] ?? 'document.pdf');
+    $token = $storage->storeOutput($result['output_path'], $originalFilename);
+
+    echo json_encode([
+        'success' => true,
+        'download_url' => 'download.php?token=' . $token,
+        'original_size' => $result['original_size'],
+        'final_size' => $result['final_size'],
+        'target_size' => $result['target_size'],
+        'target_kb' => $targetKb,
+        'compression_percent' => $result['compression_percent'],
+        'status' => $result['status'],
+        'status_label' => $result['status_label'],
+        'message' => $result['message'],
+        'exact_match' => $result['exact_match'],
+        'padded_bytes' => $result['padded_bytes'],
+        'attempts_count' => $result['attempts_count'],
+        'attempts' => $result['attempts'],
+    ], JSON_THROW_ON_ERROR);
+} catch (InvalidArgumentException $e) {
+    jsonError($e->getMessage(), 400);
+} catch (Throwable $e) {
+    jsonError('Compression failed: ' . $e->getMessage(), 500);
+} finally {
+    // Immediately delete uploaded original and all intermediate candidate files.
+    $storage->removeDirectory($workDir);
+}

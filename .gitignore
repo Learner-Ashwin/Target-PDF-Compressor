@@ -1,0 +1,7 @@
+/uploads/
+/tmp/
+*.pdf
+.env
+.env.*
+!.env.example
+.DS_Store
