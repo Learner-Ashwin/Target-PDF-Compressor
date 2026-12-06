@@ -10,12 +10,19 @@
     const fileSizeEl = document.getElementById('file-size');
     const clearFileBtn = document.getElementById('clear-file-btn');
 
-    const targetKbInput = document.getElementById('target-kb');
+    const targetSizeInput = document.getElementById('target-size');
+    const targetUnitHeading = document.getElementById('target-unit-heading');
+    const unitButtons = Array.from(document.querySelectorAll('.unit-btn'));
     const targetBytesPreview = document.getElementById('target-bytes-preview');
     const presetButtons = Array.from(document.querySelectorAll('.preset-btn'));
     const compressBtn = document.getElementById('compress-btn');
 
     const errorBox = document.getElementById('error-box');
+    const warningBox = document.getElementById('warning-box');
+    const warningMessage = document.getElementById('warning-message');
+    const proceedLowQualityBtn = document.getElementById('proceed-low-quality-btn');
+    const downloadReadableBtn = document.getElementById('download-readable-btn');
+    const cancelLowQualityBtn = document.getElementById('cancel-low-quality-btn');
     const progressBox = document.getElementById('progress-box');
     const progressText = document.getElementById('progress-text');
 
@@ -35,7 +42,11 @@
     const attemptsTbody = document.getElementById('attempts-tbody');
 
     const maxUploadBytes = Number(form.dataset.maxUpload || 0);
+    const maxTargetKb = Number(targetSizeInput.dataset.maxKb || 51200);
+    const maxTargetMb = Math.floor(maxTargetKb / 1024);
     let activeFile = null;
+    let targetUnit = 'kb';
+    let pendingTarget = null;
 
     function formatBytes(bytes) {
         if (bytes >= 1048576) {
@@ -57,8 +68,30 @@
         errorBox.classList.add('hidden');
     }
 
+    function clearWarning() {
+        pendingTarget = null;
+        warningMessage.textContent = '';
+        downloadReadableBtn.href = '#';
+        downloadReadableBtn.classList.add('hidden');
+        warningBox.classList.add('hidden');
+    }
+
+    function showWarning(data, targetValue, unit) {
+        pendingTarget = { value: targetValue, unit };
+        warningMessage.textContent = data.message || 'Proceeding may reduce PDF readability.';
+        if (data.download_url) {
+            downloadReadableBtn.href = data.download_url;
+            downloadReadableBtn.textContent = 'Download Readable (' + formatBytes(data.final_size) + ')';
+            downloadReadableBtn.classList.remove('hidden');
+        } else {
+            downloadReadableBtn.classList.add('hidden');
+        }
+        warningBox.classList.remove('hidden');
+    }
+
     function setSelectedFile(file) {
         clearError();
+        clearWarning();
         if (!file) {
             activeFile = null;
             pdfInput.value = '';
@@ -86,17 +119,102 @@
         selectedFileBox.classList.remove('hidden');
     }
 
-    function updateTargetPreview() {
-        const val = parseInt(targetKbInput.value, 10);
-        if (!Number.isNaN(val) && val > 0) {
-            targetBytesPreview.textContent = val.toLocaleString() + ' KB = ' + (val * 1024).toLocaleString() + ' bytes';
+    function parseTargetInput() {
+        const raw = targetSizeInput.value.trim();
+        if (raw === '') {
+            return null;
+        }
+        if (targetUnit === 'kb') {
+            if (!/^\d+$/.test(raw)) {
+                return null;
+            }
+            const kb = parseInt(raw, 10);
+            if (kb < 1 || kb > maxTargetKb) {
+                return null;
+            }
+            return { value: kb, unit: 'kb', bytes: kb * 1024 };
+        }
+
+        if (!/^\d+(?:\.\d+)?$/.test(raw)) {
+            return null;
+        }
+        const mb = parseFloat(raw);
+        const bytes = Math.round(mb * 1048576);
+        if (!Number.isFinite(mb) || bytes < 1024 || bytes > maxTargetKb * 1024) {
+            return null;
+        }
+        return { value: mb, unit: 'mb', bytes };
+    }
+
+    function setTargetUnit(nextUnit, convertValue = true) {
+        if (nextUnit !== 'kb' && nextUnit !== 'mb') {
+            return;
+        }
+        if (nextUnit === targetUnit) {
+            return;
+        }
+
+        const prevVal = parseFloat(targetSizeInput.value);
+        targetUnit = nextUnit;
+
+        unitButtons.forEach((btn) => {
+            const isActive = btn.dataset.unit === targetUnit;
+            btn.classList.toggle('active', isActive);
+            btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+        });
+
+        targetUnitHeading.textContent = targetUnit.toUpperCase();
+
+        if (targetUnit === 'kb') {
+            targetSizeInput.min = '1';
+            targetSizeInput.max = String(maxTargetKb);
+            targetSizeInput.step = '1';
+            if (convertValue && Number.isFinite(prevVal) && prevVal > 0) {
+                targetSizeInput.value = String(Math.max(1, Math.min(maxTargetKb, Math.round(prevVal * 1024))));
+            }
         } else {
-            targetBytesPreview.textContent = 'Enter a whole number in KB';
+            targetSizeInput.min = '0.01';
+            targetSizeInput.max = String(maxTargetMb);
+            targetSizeInput.step = 'any';
+            if (convertValue && Number.isFinite(prevVal) && prevVal > 0) {
+                const converted = prevVal / 1024;
+                const decimals = converted < 0.1 ? 3 : 2;
+                targetSizeInput.value = String(parseFloat(converted.toFixed(decimals)));
+            }
+        }
+
+        clearWarning();
+        updateTargetPreview();
+    }
+
+    function updateTargetPreview() {
+        const parsed = parseTargetInput();
+        if (parsed) {
+            if (parsed.unit === 'mb') {
+                const approxKb = Math.round(parsed.bytes / 1024);
+                targetBytesPreview.textContent =
+                    parsed.value.toLocaleString() +
+                    ' MB = ' +
+                    approxKb.toLocaleString() +
+                    ' KB (' +
+                    parsed.bytes.toLocaleString() +
+                    ' bytes)';
+            } else {
+                targetBytesPreview.textContent =
+                    parsed.value.toLocaleString() + ' KB = ' + parsed.bytes.toLocaleString() + ' bytes';
+            }
+        } else {
+            targetBytesPreview.textContent =
+                targetUnit === 'mb'
+                    ? 'Enter a valid size in MB (max ' + maxTargetMb + ' MB)'
+                    : 'Enter a whole number in KB (1 – ' + maxTargetKb.toLocaleString() + ')';
         }
 
         presetButtons.forEach((btn) => {
-            const presetKb = parseInt(btn.dataset.kb || '0', 10);
-            btn.classList.toggle('active', presetKb === val);
+            const presetVal = parseFloat(btn.dataset.value || '0');
+            const presetUnit = btn.dataset.unit || 'kb';
+            const matches = Boolean(parsed && presetUnit === parsed.unit && presetVal === parsed.value);
+            btn.classList.toggle('active', matches);
         });
     }
 
@@ -153,26 +271,42 @@
         }
     });
 
+    unitButtons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+            setTargetUnit(btn.dataset.unit || 'kb', true);
+            targetSizeInput.focus();
+        });
+    });
+
     presetButtons.forEach((btn) => {
         btn.addEventListener('click', () => {
-            targetKbInput.value = btn.dataset.kb || '499';
+            const presetUnit = btn.dataset.unit === 'mb' ? 'mb' : 'kb';
+            setTargetUnit(presetUnit, false);
+            targetSizeInput.value = btn.dataset.value || '499';
+            clearWarning();
             updateTargetPreview();
         });
     });
 
-    targetKbInput.addEventListener('input', updateTargetPreview);
+    targetSizeInput.addEventListener('input', () => {
+        clearWarning();
+        updateTargetPreview();
+    });
 
     function renderResult(data) {
         resultBadge.className = 'status-badge';
-        if (data.exact_match) {
-            resultBadge.classList.add('status-exact');
-        } else if (data.status === 'target_unachievable') {
+        if (data.readability_hampered || data.status === 'target_unachievable') {
             resultBadge.classList.add('status-warn');
+        } else if (data.exact_match) {
+            resultBadge.classList.add('status-exact');
         } else {
             resultBadge.classList.add('status-under');
         }
 
-        resultBadge.textContent = data.status_label || 'Complete';
+        const labelBase = data.status_label || 'Complete';
+        resultBadge.textContent = data.readability_hampered
+            ? labelBase + ' (Reduced Readability)'
+            : labelBase;
         resultMessage.textContent = data.message || '';
         downloadBtn.href = data.download_url;
 
@@ -182,7 +316,9 @@
         statFinal.textContent = formatBytes(data.final_size);
         statFinalBytes.textContent = data.final_size.toLocaleString() + ' bytes';
 
-        statTarget.textContent = data.target_kb.toLocaleString() + ' KB';
+        statTarget.textContent = data.target_unit === 'mb'
+            ? Number(data.target_value).toLocaleString() + ' MB'
+            : data.target_kb.toLocaleString() + ' KB';
         statTargetBytes.textContent = data.target_size.toLocaleString() + ' bytes';
 
         const pct = Number(data.compression_percent || 0);
@@ -224,9 +360,9 @@
         resultBox.classList.remove('hidden');
     }
 
-    form.addEventListener('submit', async (e) => {
-        e.preventDefault();
+    async function submitCompression(targetValue, unit, allowLowQuality) {
         clearError();
+        clearWarning();
         resultBox.classList.add('hidden');
 
         if (!activeFile) {
@@ -234,18 +370,44 @@
             return;
         }
 
-        const targetKb = parseInt(targetKbInput.value, 10);
-        if (Number.isNaN(targetKb) || targetKb < 1) {
-            showError('Please enter a valid whole-number target size in KB.');
+        const parsed = parseTargetInput();
+        const effectiveValue = targetValue ?? (parsed ? parsed.value : NaN);
+        const effectiveUnit = unit || targetUnit;
+
+        if (!Number.isFinite(effectiveValue) || effectiveValue <= 0) {
+            showError(
+                effectiveUnit === 'mb'
+                    ? 'Please enter a valid target size in MB (e.g. 1.5).'
+                    : 'Please enter a valid whole-number target size in KB.'
+            );
+            return;
+        }
+
+        if (effectiveUnit === 'kb' && !Number.isInteger(effectiveValue)) {
+            showError('Please enter a whole number when using KB, or switch to MB for decimals.');
+            return;
+        }
+
+        const approxBytes = Math.round(effectiveValue * (effectiveUnit === 'mb' ? 1048576 : 1024));
+        if (approxBytes < 1024 || approxBytes > maxTargetKb * 1024) {
+            showError('Target size must be between 1 KB and ' + maxTargetMb + ' MB.');
             return;
         }
 
         const formData = new FormData();
         formData.append('pdf', activeFile);
-        formData.append('target_kb', String(targetKb));
+        formData.append('target_value', String(effectiveValue));
+        formData.append('target_unit', effectiveUnit);
+        formData.append('target_kb', String(Math.max(1, Math.round(approxBytes / 1024))));
+        if (allowLowQuality) {
+            formData.append('allow_low_quality', '1');
+        }
 
         compressBtn.disabled = true;
-        progressText.textContent = 'Uploading PDF and searching optimal Ghostscript compression settings...';
+        proceedLowQualityBtn.disabled = true;
+        progressText.textContent = allowLowQuality
+            ? 'Applying aggressive Ghostscript compression (lower DPI / quality)...'
+            : 'Uploading PDF and searching optimal Ghostscript compression settings...';
         progressBox.classList.remove('hidden');
 
         try {
@@ -266,13 +428,48 @@
                 throw new Error((payload && payload.error) || 'Compression failed.');
             }
 
+            if (payload.requires_confirmation) {
+                showWarning(payload, effectiveValue, effectiveUnit);
+                return;
+            }
+
             renderResult(payload);
         } catch (err) {
             showError(err instanceof Error ? err.message : 'Compression request failed.');
         } finally {
             progressBox.classList.add('hidden');
             compressBtn.disabled = false;
+            proceedLowQualityBtn.disabled = false;
         }
+    }
+
+    form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const parsed = parseTargetInput();
+        if (!parsed) {
+            showError(
+                targetUnit === 'mb'
+                    ? 'Please enter a valid target size in MB between 0.01 and ' + maxTargetMb + ' MB.'
+                    : 'Please enter a valid whole-number target size in KB between 1 and ' + maxTargetKb.toLocaleString() + '.'
+            );
+            return;
+        }
+        await submitCompression(parsed.value, parsed.unit, false);
+    });
+
+    proceedLowQualityBtn.addEventListener('click', async () => {
+        if (pendingTarget) {
+            await submitCompression(pendingTarget.value, pendingTarget.unit, true);
+            return;
+        }
+        const parsed = parseTargetInput();
+        if (parsed) {
+            await submitCompression(parsed.value, parsed.unit, true);
+        }
+    });
+
+    cancelLowQualityBtn.addEventListener('click', () => {
+        clearWarning();
     });
 
     updateTargetPreview();

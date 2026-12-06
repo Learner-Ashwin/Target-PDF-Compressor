@@ -76,25 +76,60 @@ if ($uploadedSize > $maxUploadBytes) {
     ), 413);
 }
 
-$rawTargetKb = trim((string) ($_POST['target_kb'] ?? ''));
-if ($rawTargetKb === '' || !ctype_digit($rawTargetKb)) {
-    jsonError('Please enter a valid whole-number target size in KB (e.g. 499).');
+$targetUnit = strtolower(trim((string) ($_POST['target_unit'] ?? 'kb')));
+if (!in_array($targetUnit, ['kb', 'mb'], true)) {
+    jsonError('Invalid target size unit. Use KB or MB.');
 }
 
-$targetKb = (int) $rawTargetKb;
-if ($targetKb < UploadConfig::MIN_TARGET_KB || $targetKb > UploadConfig::MAX_TARGET_KB) {
-    jsonError(sprintf(
-        'Target size must be between %d KB and %s KB.',
-        UploadConfig::MIN_TARGET_KB,
-        number_format(UploadConfig::MAX_TARGET_KB)
-    ));
+$rawTargetValue = trim((string) ($_POST['target_value'] ?? $_POST['target_kb'] ?? ''));
+$maxTargetBytes = UploadConfig::MAX_TARGET_KB * 1024;
+$minTargetBytes = UploadConfig::MIN_TARGET_KB * 1024;
+
+if ($targetUnit === 'kb') {
+    if ($rawTargetValue === '' || !ctype_digit($rawTargetValue)) {
+        jsonError('Please enter a valid whole-number target size in KB (e.g. 499).');
+    }
+
+    $targetKb = (int) $rawTargetValue;
+    if ($targetKb < UploadConfig::MIN_TARGET_KB || $targetKb > UploadConfig::MAX_TARGET_KB) {
+        jsonError(sprintf(
+            'Target size must be between %d KB and %s KB.',
+            UploadConfig::MIN_TARGET_KB,
+            number_format(UploadConfig::MAX_TARGET_KB)
+        ));
+    }
+
+    $targetValue = $targetKb;
+    $targetBytes = $targetKb * 1024;
+} else {
+    if ($rawTargetValue === '' || preg_match('/^\d+(?:\.\d+)?$/', $rawTargetValue) !== 1) {
+        jsonError('Please enter a valid target size in MB (e.g. 1.5).');
+    }
+
+    $targetMb = (float) $rawTargetValue;
+    $targetBytes = (int) round($targetMb * 1048576);
+    if ($targetBytes < $minTargetBytes || $targetBytes > $maxTargetBytes) {
+        jsonError(sprintf(
+            'Target size must be between %d KB and %s MB.',
+            UploadConfig::MIN_TARGET_KB,
+            number_format(UploadConfig::MAX_TARGET_KB / 1024, 0)
+        ));
+    }
+
+    $targetValue = $targetMb;
+    $targetKb = (int) max(1, round($targetBytes / 1024));
 }
 
 if (PdfCompressor::getGhostscriptVersion() === null) {
     jsonError('Ghostscript is not installed or not accessible on this server.', 500);
 }
 
-$targetBytes = $targetKb * 1024;
+$allowLowQuality = in_array(
+    strtolower(trim((string) ($_POST['allow_low_quality'] ?? ''))),
+    ['1', 'true', 'yes'],
+    true
+);
+
 $storage = new TempStorage();
 $storage->cleanupExpired();
 $workDir = $storage->createWorkDir();
@@ -106,23 +141,32 @@ try {
     }
 
     $compressor = new PdfCompressor();
-    $result = $compressor->compressToTarget($inputPath, $targetBytes, $workDir);
+    $result = $compressor->compressToTarget($inputPath, $targetBytes, $workDir, $allowLowQuality);
 
-    $originalFilename = (string) ($file['name'] ?? 'document.pdf');
-    $token = $storage->storeOutput($result['output_path'], $originalFilename);
+    $requiresConfirmation = ($result['status'] === 'confirmation_required');
+    $downloadUrl = null;
+    if (!$requiresConfirmation || $result['final_size'] < $result['original_size']) {
+        $originalFilename = (string) ($file['name'] ?? 'document.pdf');
+        $token = $storage->storeOutput($result['output_path'], $originalFilename);
+        $downloadUrl = 'download.php?token=' . $token;
+    }
 
     echo json_encode([
         'success' => true,
-        'download_url' => 'download.php?token=' . $token,
+        'requires_confirmation' => $requiresConfirmation,
+        'download_url' => $downloadUrl,
         'original_size' => $result['original_size'],
         'final_size' => $result['final_size'],
         'target_size' => $result['target_size'],
         'target_kb' => $targetKb,
+        'target_unit' => $targetUnit,
+        'target_value' => $targetValue,
         'compression_percent' => $result['compression_percent'],
         'status' => $result['status'],
         'status_label' => $result['status_label'],
         'message' => $result['message'],
         'exact_match' => $result['exact_match'],
+        'readability_hampered' => $result['readability_hampered'],
         'padded_bytes' => $result['padded_bytes'],
         'attempts_count' => $result['attempts_count'],
         'attempts' => $result['attempts'],

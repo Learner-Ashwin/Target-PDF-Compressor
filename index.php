@@ -31,13 +31,13 @@ $gsVersion = PdfCompressor::getGhostscriptVersion();
                 </span>
             </div>
             <p class="subtitle">
-                Compress a PDF to an exact target size in KB using binary-search Ghostscript optimization while preserving readability.
+                Compress a PDF to an exact target size in KB or MB using binary-search Ghostscript optimization while preserving readability.
             </p>
         </header>
 
         <?php if ($gsVersion === null): ?>
             <div class="alert alert-error" role="alert">
-                <strong>Ghostscript not found:</strong> Please install Ghostscript (<code>gs</code>) and ensure it is available on your PATH.
+                <strong>Ghostscript not found:</strong> Please install Ghostscript (<code>gs</code> on Linux/macOS, or <code>gswin64c</code> on Windows) and ensure it is available on your PATH.
             </div>
         <?php endif; ?>
 
@@ -62,23 +62,27 @@ $gsVersion = PdfCompressor::getGhostscriptVersion();
                 <!-- Target size controls -->
                 <div class="target-section">
                     <div class="target-header">
-                        <label for="target-kb" class="field-label">Desired Output Size (KB)</label>
+                        <label for="target-size" class="field-label">Desired Output Size (<span id="target-unit-heading">KB</span>)</label>
                         <span id="target-bytes-preview" class="bytes-preview">499 KB = 510,976 bytes</span>
                     </div>
 
                     <div class="input-row">
-                        <div class="input-with-unit">
+                        <div class="input-unit-group">
                             <input
                                 type="number"
-                                id="target-kb"
-                                name="target_kb"
+                                id="target-size"
+                                name="target_value"
                                 min="<?php echo UploadConfig::MIN_TARGET_KB; ?>"
                                 max="<?php echo UploadConfig::MAX_TARGET_KB; ?>"
+                                data-max-kb="<?php echo UploadConfig::MAX_TARGET_KB; ?>"
                                 step="1"
                                 value="499"
                                 required
                             >
-                            <span class="unit">KB</span>
+                            <div class="unit-switch" role="group" aria-label="Output size unit">
+                                <button type="button" class="unit-btn active" data-unit="kb" aria-pressed="true">KB</button>
+                                <button type="button" class="unit-btn" data-unit="mb" aria-pressed="false">MB</button>
+                            </div>
                         </div>
                         <button type="submit" id="compress-btn" class="primary-btn" <?php echo $gsVersion === null ? 'disabled' : ''; ?>>
                             Compress PDF
@@ -87,16 +91,37 @@ $gsVersion = PdfCompressor::getGhostscriptVersion();
 
                     <div class="presets" aria-label="Quick target size presets">
                         <span class="presets-label">Quick targets:</span>
-                        <button type="button" class="preset-btn" data-kb="100">100 KB</button>
-                        <button type="button" class="preset-btn" data-kb="200">200 KB</button>
-                        <button type="button" class="preset-btn active" data-kb="499">499 KB</button>
-                        <button type="button" class="preset-btn" data-kb="1024">1 MB</button>
+                        <button type="button" class="preset-btn" data-value="100" data-unit="kb">100 KB</button>
+                        <button type="button" class="preset-btn" data-value="200" data-unit="kb">200 KB</button>
+                        <button type="button" class="preset-btn active" data-value="499" data-unit="kb">499 KB</button>
+                        <button type="button" class="preset-btn" data-value="1" data-unit="mb">1 MB</button>
+                        <button type="button" class="preset-btn" data-value="2" data-unit="mb">2 MB</button>
+                        <button type="button" class="preset-btn" data-value="5" data-unit="mb">5 MB</button>
                     </div>
                 </div>
             </form>
 
             <!-- Error display -->
             <div id="error-box" class="alert alert-error hidden" role="alert"></div>
+
+            <!-- Readability warning / confirmation display -->
+            <div id="warning-box" class="alert alert-warn hidden" role="alertdialog" aria-labelledby="warning-title" aria-describedby="warning-message">
+                <div class="warning-header">
+                    <strong id="warning-title">Readability Warning</strong>
+                </div>
+                <p id="warning-message" class="warning-message"></p>
+                <div class="warning-actions">
+                    <button type="button" id="proceed-low-quality-btn" class="warn-btn">
+                        Proceed Anyway (Lower Readability)
+                    </button>
+                    <a id="download-readable-btn" class="secondary-link-btn hidden" href="#" download>
+                        Download Readable Version
+                    </a>
+                    <button type="button" id="cancel-low-quality-btn" class="secondary-btn">
+                        Cancel
+                    </button>
+                </div>
+            </div>
 
             <!-- Progress / status display -->
             <div id="progress-box" class="progress-box hidden" aria-live="polite">
@@ -165,7 +190,7 @@ $gsVersion = PdfCompressor::getGhostscriptVersion();
         </section>
 
         <footer class="page-footer">
-            1 KB = 1,024 bytes &middot; Temporary uploads are isolated outside the web root and deleted automatically.
+            1 KB = 1,024 bytes &middot; 1 MB = 1,024 KB &middot; Temporary uploads are isolated outside the web root and deleted automatically.
         </footer>
     </main>
 

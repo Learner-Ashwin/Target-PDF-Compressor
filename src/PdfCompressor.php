@@ -11,24 +11,35 @@ declare(strict_types=1);
  */
 final class PdfCompressor
 {
-    private const GS_BINARY = 'gs';
     private const PROCESS_TIMEOUT_SECONDS = 30;
     private const TOTAL_BUDGET_SECONDS = 90;
 
+    private static bool $gsResolved = false;
+    private static ?string $gsBinary = null;
+    private static ?string $gsVersion = null;
+
     // Quality tiers ordered from highest visual fidelity to minimum acceptable readability.
     private const DPI_TIERS = [200, 150, 110, 85, 72];
+    private const HIGH_DPI_TIERS = [300, 250];
+
+    // Aggressive tiers used only after explicit user confirmation when readability may be hampered.
+    private const LOW_QUALITY_DPI_TIERS = [50, 36, 24, 15];
 
     // QFactor bounds in Ghostscript pdfwrite (lower = higher JPEG quality, larger file).
     private const QFACTOR_MIN = 0.08;
     private const QFACTOR_MAX = 1.65;
     private const QFACTOR_FLOOR_FALLBACK = 1.80;
+    private const QFACTOR_AGGRESSIVE_MIN = 0.50;
+    private const QFACTOR_AGGRESSIVE_MAX = 5.00;
+    private const QFACTOR_EXTREME_FLOOR = 8.00;
+    private const EXTREME_FLOOR_DPI = 12;
     private const BINARY_SEARCH_MAX_ITERS = 7;
     private const BINARY_SEARCH_EPSILON = 0.015;
+    private const DPI_BINARY_SEARCH_MAX_ITERS = 4;
 
     // Safe whitespace padding bounds.
     private const MAX_TRAILING_EOF_PADDING = 900; // Keeps %%EOF inside the last 1024 bytes per PDF spec.
-    private const MAX_PRE_STARTXREF_PADDING_BYTES = 131072; // 128 KB absolute cap.
-    private const MAX_PRE_STARTXREF_PADDING_RATIO = 0.25;   // At most 25% of target size.
+    private const MAX_PRE_STARTXREF_PADDING_BYTES = 5242880; // 5 MB absolute cap.
 
     private float $startTime = 0.0;
     private int $attemptCounter = 0;
@@ -41,12 +52,73 @@ final class PdfCompressor
      */
     public static function getGhostscriptVersion(): ?string
     {
-        $result = self::runProcess([self::GS_BINARY, '--version'], 5);
-        if ($result['exit_code'] !== 0) {
-            return null;
+        self::resolveGhostscript();
+        return self::$gsVersion;
+    }
+
+    /**
+     * Resolves and caches the Ghostscript executable path and version.
+     */
+    private static function resolveGhostscript(): void
+    {
+        if (self::$gsResolved) {
+            return;
         }
-        $version = trim($result['stdout']);
-        return $version !== '' ? $version : null;
+        self::$gsResolved = true;
+
+        foreach (self::getGhostscriptCandidates() as $candidate) {
+            $result = self::runProcess([$candidate, '--version'], 5);
+            if ($result['exit_code'] === 0) {
+                $version = trim($result['stdout']);
+                if ($version !== '') {
+                    self::$gsBinary = $candidate;
+                    self::$gsVersion = $version;
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns candidate Ghostscript executable names/paths for the current OS.
+     *
+     * @return array<int, string>
+     */
+    private static function getGhostscriptCandidates(): array
+    {
+        if (PHP_OS_FAMILY !== 'Windows') {
+            return ['gs'];
+        }
+
+        $candidates = ['gswin64c', 'gswin32c', 'gs'];
+
+        $programDirs = [
+            getenv('ProgramFiles') ?: 'C:\\Program Files' => 'gswin64c.exe',
+            getenv('ProgramFiles(x86)') ?: 'C:\\Program Files (x86)' => 'gswin32c.exe',
+        ];
+
+        foreach ($programDirs as $baseDir => $exeName) {
+            $pattern = rtrim($baseDir, '\\/') . '\\gs\\gs*\\bin\\' . $exeName;
+            $matches = glob($pattern, GLOB_NOSORT);
+            if (is_array($matches) && $matches !== []) {
+                // Prefer the newest installed version first.
+                rsort($matches, SORT_NATURAL);
+                foreach ($matches as $match) {
+                    $candidates[] = $match;
+                }
+            }
+        }
+
+        return array_values(array_unique($candidates));
+    }
+
+    private static function requireGhostscriptBinary(): string
+    {
+        self::resolveGhostscript();
+        if (self::$gsBinary === null) {
+            throw new RuntimeException('Ghostscript is not installed or not accessible on this server.');
+        }
+        return self::$gsBinary;
     }
 
     /**
@@ -62,14 +134,19 @@ final class PdfCompressor
      *     status_label: string,
      *     message: string,
      *     exact_match: bool,
+     *     readability_hampered: bool,
      *     padded_bytes: int,
-     *     compression_percent: float,
      *     attempts_count: int,
-     *     attempts: array<int, array<string, mixed>>
+     *     attempts: array<int, array<string, mixed>>,
+     *     compression_percent: float
      * }
      */
-    public function compressToTarget(string $inputPath, int $targetBytes, string $workDir): array
-    {
+    public function compressToTarget(
+        string $inputPath,
+        int $targetBytes,
+        string $workDir,
+        bool $allowLowQuality = false
+    ): array {
         $this->startTime = microtime(true);
         $this->attemptCounter = 0;
         $this->attempts = [];
@@ -103,12 +180,14 @@ final class PdfCompressor
                 message: $isExact
                     ? 'The uploaded PDF already matches your exact target size.'
                     : 'The uploaded PDF is already smaller than your target size, so it was kept untouched to preserve 100% original quality.',
-                paddedBytes: 0
+                paddedBytes: 0,
+                readabilityHampered: false
             );
         }
 
         $bestUnder = null;       // Best candidate with size <= targetBytes (prioritizing highest quality)
         $smallestOverall = null; // Smallest candidate overall (fallback if target is unachievable)
+        $usedAggressiveCompression = false;
 
         // Step 1: Try lossless structural optimization first (no downsampling, no forced JPEG recompression).
         $lossless = $this->runCompressionAttempt($inputPath, $workDir, 'lossless', null, null);
@@ -116,87 +195,59 @@ final class PdfCompressor
             $this->updateCandidates($lossless, $targetBytes, $bestUnder, $smallestOverall);
         }
 
-        // Step 2: If lossless didn't hit <= targetBytes, search DPI tiers + QFactor via binary search.
-        if ($bestUnder === null) {
+        // Step 2A: If user has NOT yet confirmed readability degradation, search normal readable tiers first.
+        if ($bestUnder === null && !$allowLowQuality) {
             $previousProbeSize = null;
+            $lastFailedDpi = null;
 
             foreach (self::DPI_TIERS as $dpi) {
                 if ($this->isBudgetExceeded()) {
                     break;
                 }
 
-                // Probe the lowest acceptable quality (highest QFactor) for this DPI tier first.
-                $probe = $this->runCompressionAttempt($inputPath, $workDir, "dpi_{$dpi}_probe", $dpi, self::QFACTOR_MAX);
-                if ($probe === null) {
-                    continue;
+                $tierResult = $this->searchDpiTier(
+                    $inputPath,
+                    $workDir,
+                    $dpi,
+                    self::QFACTOR_MIN,
+                    self::QFACTOR_MAX,
+                    $targetBytes,
+                    $bestUnder,
+                    $smallestOverall,
+                    'dpi'
+                );
+
+                if ($tierResult['reached']) {
+                    break;
                 }
 
-                $this->updateCandidates($probe, $targetBytes, $bestUnder, $smallestOverall);
+                $lastFailedDpi = $dpi;
 
-                if ($probe['size'] > $targetBytes) {
-                    // If size barely changed compared to the previous lower-compression DPI probe,
-                    // PDF size is likely dominated by fonts/vectors rather than raster images.
+                if ($tierResult['probe_size'] !== null) {
                     if (
                         $previousProbeSize !== null
-                        && $dpi <= 110
-                        && abs($probe['size'] - $previousProbeSize) <= 256
+                        && $dpi <= 85
+                        && abs($tierResult['probe_size'] - $previousProbeSize) <= 256
                     ) {
                         break;
                     }
-                    $previousProbeSize = $probe['size'];
-                    continue;
+                    $previousProbeSize = $tierResult['probe_size'];
                 }
+            }
 
-                // This DPI tier can achieve <= targetBytes!
-                // Check the highest quality (lowest QFactor) at this DPI tier before binary searching.
-                $highQuality = $this->runCompressionAttempt($inputPath, $workDir, "dpi_{$dpi}_hq", $dpi, self::QFACTOR_MIN);
-                if ($highQuality !== null) {
-                    $this->updateCandidates($highQuality, $targetBytes, $bestUnder, $smallestOverall);
-                    if ($highQuality['size'] <= $targetBytes) {
-                        // Even high quality at this DPI is under target; no need to degrade further.
-                        break;
-                    }
-                }
-
-                // Binary search QFactor in [QFACTOR_MIN, QFACTOR_MAX] for highest quality <= targetBytes.
-                $low = self::QFACTOR_MIN;
-                $high = self::QFACTOR_MAX;
-
-                for ($iter = 0; $iter < self::BINARY_SEARCH_MAX_ITERS; $iter++) {
-                    if ($this->isBudgetExceeded() || ($high - $low) < self::BINARY_SEARCH_EPSILON) {
-                        break;
-                    }
-
-                    $mid = round(($low + $high) / 2.0, 3);
-                    if ($mid <= $low || $mid >= $high) {
-                        break;
-                    }
-
-                    $candidate = $this->runCompressionAttempt($inputPath, $workDir, "dpi_{$dpi}_bs", $dpi, $mid);
-                    if ($candidate === null) {
-                        break;
-                    }
-
-                    $this->updateCandidates($candidate, $targetBytes, $bestUnder, $smallestOverall);
-
-                    if ($candidate['size'] === $targetBytes) {
-                        break;
-                    }
-
-                    if ($candidate['size'] < $targetBytes) {
-                        // Target satisfied; try moving toward higher quality (smaller QFactor).
-                        $high = $mid;
-                        if (($targetBytes - $candidate['size']) <= 256) {
-                            break;
-                        }
-                    } else {
-                        // Still too large; move toward stronger compression (larger QFactor).
-                        $low = $mid;
-                    }
-                }
-
-                // Found the highest-DPI tier capable of reaching <= targetBytes.
-                break;
+            // Preserve maximum detail if we landed noticeably below targetBytes.
+            if ($bestUnder !== null) {
+                $this->refineQualityUpward(
+                    $inputPath,
+                    $workDir,
+                    $targetBytes,
+                    $lastFailedDpi,
+                    self::QFACTOR_MIN,
+                    self::QFACTOR_MAX,
+                    $bestUnder,
+                    $smallestOverall,
+                    'dpi'
+                );
             }
 
             // One cautious fallback check at minimum acceptable floor (72 DPI, QFactor 1.80) if still over target.
@@ -205,6 +256,144 @@ final class PdfCompressor
                 if ($floor !== null) {
                     $this->updateCandidates($floor, $targetBytes, $bestUnder, $smallestOverall);
                 }
+            }
+
+            // If readable passes could not reach targetBytes, require explicit confirmation before degrading readability.
+            if ($bestUnder === null) {
+                $bestReadablePath = $workDir . DIRECTORY_SEPARATOR . 'final_readable_preview.pdf';
+                $bestReadableSize = $originalSize;
+
+                if ($smallestOverall !== null && $smallestOverall['size'] < $originalSize) {
+                    $bestReadablePath = $smallestOverall['path'];
+                    $bestReadableSize = $smallestOverall['size'];
+                } elseif (!@copy($inputPath, $bestReadablePath)) {
+                    throw new RuntimeException('Failed to prepare preview PDF.');
+                }
+
+                $warningMessage = ($bestReadableSize < $originalSize)
+                    ? sprintf(
+                        'Reaching %s bytes requires aggressive compression below the 72 DPI readability floor (best readable size achieved: %s bytes). Image quality and text legibility in scanned pages will be degraded. Do you want to proceed anyway?',
+                        number_format($targetBytes),
+                        number_format($bestReadableSize)
+                    )
+                    : sprintf(
+                        'Could not reach %s bytes within normal readability limits (current smallest: %s bytes). Proceeding will apply aggressive low-DPI compression that may severely degrade image quality and text legibility.',
+                        number_format($targetBytes),
+                        number_format($bestReadableSize)
+                    );
+
+                return $this->buildResult(
+                    outputPath: $bestReadablePath,
+                    originalSize: $originalSize,
+                    finalSize: $bestReadableSize,
+                    targetBytes: $targetBytes,
+                    status: 'confirmation_required',
+                    statusLabel: 'Readability Warning',
+                    message: $warningMessage,
+                    paddedBytes: 0,
+                    readabilityHampered: false
+                );
+            }
+        }
+
+        // Step 2B: User confirmed proceeding with readability-hampering compression.
+        if ($bestUnder === null && $allowLowQuality) {
+            $usedAggressiveCompression = true;
+
+            // First try 72 DPI with higher QFactor [1.80, 5.00] before dropping resolution below 72 DPI.
+            if (!$this->isBudgetExceeded()) {
+                $this->searchDpiTier(
+                    $inputPath,
+                    $workDir,
+                    72,
+                    self::QFACTOR_FLOOR_FALLBACK,
+                    self::QFACTOR_AGGRESSIVE_MAX,
+                    $targetBytes,
+                    $bestUnder,
+                    $smallestOverall,
+                    'agg'
+                );
+            }
+
+            // Next step down through aggressive low-DPI tiers.
+            if ($bestUnder === null) {
+                $previousProbeSize = null;
+                $lastFailedDpi = 72;
+
+                foreach (self::LOW_QUALITY_DPI_TIERS as $dpi) {
+                    if ($this->isBudgetExceeded()) {
+                        break;
+                    }
+
+                    $tierResult = $this->searchDpiTier(
+                        $inputPath,
+                        $workDir,
+                        $dpi,
+                        self::QFACTOR_AGGRESSIVE_MIN,
+                        self::QFACTOR_AGGRESSIVE_MAX,
+                        $targetBytes,
+                        $bestUnder,
+                        $smallestOverall,
+                        'agg'
+                    );
+
+                    if ($tierResult['reached']) {
+                        break;
+                    }
+
+                    $lastFailedDpi = $dpi;
+
+                    if ($tierResult['probe_size'] !== null) {
+                        if (
+                            $previousProbeSize !== null
+                            && $dpi <= 24
+                            && abs($tierResult['probe_size'] - $previousProbeSize) <= 64
+                        ) {
+                            break;
+                        }
+                        $previousProbeSize = $tierResult['probe_size'];
+                    }
+                }
+
+                if ($bestUnder !== null) {
+                    $this->refineQualityUpward(
+                        $inputPath,
+                        $workDir,
+                        $targetBytes,
+                        $lastFailedDpi,
+                        self::QFACTOR_AGGRESSIVE_MIN,
+                        self::QFACTOR_AGGRESSIVE_MAX,
+                        $bestUnder,
+                        $smallestOverall,
+                        'agg'
+                    );
+                }
+            }
+
+            // Final extreme floor attempt if still above target.
+            if ($bestUnder === null && !$this->isBudgetExceeded()) {
+                $extreme = $this->runCompressionAttempt(
+                    $inputPath,
+                    $workDir,
+                    'agg_floor_' . self::EXTREME_FLOOR_DPI,
+                    self::EXTREME_FLOOR_DPI,
+                    self::QFACTOR_EXTREME_FLOOR
+                );
+                if ($extreme !== null) {
+                    $this->updateCandidates($extreme, $targetBytes, $bestUnder, $smallestOverall);
+                }
+            }
+
+            // Last-resort rasterization fallback (renders pages as compressed JPEG/grayscale-JPEG PDF)
+            // so even font/vector-heavy PDFs can be compressed down to targetBytes once confirmed.
+            if ($bestUnder === null && !$this->isBudgetExceeded()) {
+                $this->searchRasterizedCompression(
+                    $inputPath,
+                    $workDir,
+                    $targetBytes,
+                    $bestUnder,
+                    $smallestOverall
+                );
             }
         }
 
@@ -223,15 +412,20 @@ final class PdfCompressor
                 }
             }
 
+            $qualityNote = $usedAggressiveCompression
+                ? ' Aggressive low-DPI compression was used, so readability may be reduced.'
+                : '';
+
             $isExact = ($chosenSize === $targetBytes);
             if ($isExact) {
                 $message = $paddedBytes > 0
                     ? sprintf(
-                        'Exact target reached (%s bytes, including %s bytes of validated PDF whitespace padding).',
+                        'Exact target reached (%s bytes, including %s bytes of validated PDF whitespace padding).%s',
                         number_format($chosenSize),
-                        number_format($paddedBytes)
+                        number_format($paddedBytes),
+                        $qualityNote
                     )
-                    : sprintf('Exact target reached (%s bytes) without padding.', number_format($chosenSize));
+                    : sprintf('Exact target reached (%s bytes) without padding.%s', number_format($chosenSize), $qualityNote);
 
                 return $this->buildResult(
                     outputPath: $chosenPath,
@@ -241,7 +435,8 @@ final class PdfCompressor
                     status: 'exact_match',
                     statusLabel: 'Exact Target Match',
                     message: $message,
-                    paddedBytes: $paddedBytes
+                    paddedBytes: $paddedBytes,
+                    readabilityHampered: $usedAggressiveCompression
                 );
             }
 
@@ -253,15 +448,17 @@ final class PdfCompressor
                 status: 'under_target',
                 statusLabel: 'Compressed Under Target',
                 message: sprintf(
-                    'Compressed below your target to %s bytes (exact byte padding was skipped because the %s-byte gap exceeded safe PDF padding limits).',
+                    'Compressed below your target to %s bytes (exact byte padding was skipped because the %s-byte gap exceeded safe PDF padding limits).%s',
                     number_format($chosenSize),
-                    number_format($targetBytes - $chosenSize)
+                    number_format($targetBytes - $chosenSize),
+                    $qualityNote
                 ),
-                paddedBytes: 0
+                paddedBytes: 0,
+                readabilityHampered: $usedAggressiveCompression
             );
         }
 
-        // Target could not be reached within acceptable readability bounds.
+        // Target could not be reached even after aggressive compression.
         if ($smallestOverall !== null && $smallestOverall['size'] < $originalSize) {
             return $this->buildResult(
                 outputPath: $smallestOverall['path'],
@@ -269,13 +466,14 @@ final class PdfCompressor
                 finalSize: $smallestOverall['size'],
                 targetBytes: $targetBytes,
                 status: 'target_unachievable',
-                statusLabel: 'Target Not Achievable Without Quality Loss',
+                statusLabel: 'Compressed to Minimum Possible',
                 message: sprintf(
-                    'Could not reach %s bytes without unacceptable quality loss. Returning the best readable result at %s bytes.',
+                    'Could not reach %s bytes even with aggressive compression (likely due to text/vector/font content). Returning the smallest possible result at %s bytes.',
                     number_format($targetBytes),
                     number_format($smallestOverall['size'])
                 ),
-                paddedBytes: 0
+                paddedBytes: 0,
+                readabilityHampered: $usedAggressiveCompression
             );
         }
 
@@ -292,9 +490,192 @@ final class PdfCompressor
             targetBytes: $targetBytes,
             status: 'target_unachievable',
             statusLabel: 'Cannot Compress Further',
-            message: 'This PDF is already tightly optimized and could not be reduced further without unacceptable quality loss.',
-            paddedBytes: 0
+            message: 'This PDF is already tightly optimized (or dominated by fonts/vectors) and could not be reduced further.',
+            paddedBytes: 0,
+            readabilityHampered: false
         );
+    }
+
+    /**
+     * Probes $qMax at $dpi and binary-searches [$qMin, $qMax] if the target size is achievable.
+     *
+     * @param array{path: string, size: int, dpi: ?int, qfactor: ?float, label: string}|null $bestUnder
+     * @param array{path: string, size: int, dpi: ?int, qfactor: ?float, label: string}|null $smallestOverall
+     * @return array{reached: bool, probe_size: ?int}
+     */
+    private function searchDpiTier(
+        string $inputPath,
+        string $workDir,
+        int $dpi,
+        float $qMin,
+        float $qMax,
+        int $targetBytes,
+        ?array &$bestUnder,
+        ?array &$smallestOverall,
+        string $prefix
+    ): array {
+        $probe = $this->runCompressionAttempt($inputPath, $workDir, "{$prefix}_{$dpi}_probe", $dpi, $qMax);
+        if ($probe === null) {
+            return ['reached' => false, 'probe_size' => null];
+        }
+
+        $this->updateCandidates($probe, $targetBytes, $bestUnder, $smallestOverall);
+
+        if ($probe['size'] > $targetBytes) {
+            return ['reached' => false, 'probe_size' => $probe['size']];
+        }
+
+        $highQuality = $this->runCompressionAttempt($inputPath, $workDir, "{$prefix}_{$dpi}_hq", $dpi, $qMin);
+        if ($highQuality !== null) {
+            $this->updateCandidates($highQuality, $targetBytes, $bestUnder, $smallestOverall);
+            if ($highQuality['size'] <= $targetBytes) {
+                return ['reached' => true, 'probe_size' => $probe['size']];
+            }
+        }
+
+        $low = $qMin;
+        $high = $qMax;
+
+        for ($iter = 0; $iter < self::BINARY_SEARCH_MAX_ITERS; $iter++) {
+            if ($this->isBudgetExceeded() || ($high - $low) < self::BINARY_SEARCH_EPSILON) {
+                break;
+            }
+
+            $mid = round(($low + $high) / 2.0, 3);
+            if ($mid <= $low || $mid >= $high) {
+                break;
+            }
+
+            $candidate = $this->runCompressionAttempt($inputPath, $workDir, "{$prefix}_{$dpi}_bs", $dpi, $mid);
+            if ($candidate === null) {
+                break;
+            }
+
+            $this->updateCandidates($candidate, $targetBytes, $bestUnder, $smallestOverall);
+
+            if ($candidate['size'] === $targetBytes) {
+                break;
+            }
+
+            if ($candidate['size'] < $targetBytes) {
+                $high = $mid;
+                if (($targetBytes - $candidate['size']) <= 256) {
+                    break;
+                }
+            } else {
+                $low = $mid;
+            }
+        }
+
+        return ['reached' => true, 'probe_size' => $probe['size']];
+    }
+
+    /**
+     * When the winning candidate is well below $targetBytes, tries higher DPIs and
+     * AutoFilter (no forced JPEG) to preserve as much detail as possible within the budget.
+     *
+     * @param array{path: string, size: int, dpi: ?int, qfactor: ?float, label: string} $bestUnder
+     * @param array{path: string, size: int, dpi: ?int, qfactor: ?float, label: string}|null $smallestOverall
+     */
+    private function refineQualityUpward(
+        string $inputPath,
+        string $workDir,
+        int $targetBytes,
+        ?int $lastFailedDpi,
+        float $qMin,
+        float $qMax,
+        array &$bestUnder,
+        ?array &$smallestOverall,
+        string $prefix
+    ): void {
+        if ($bestUnder['dpi'] === null || $this->isBudgetExceeded()) {
+            return;
+        }
+
+        // If 200 DPI already fits well under target, check if 300 or 250 DPI also fits.
+        if ($lastFailedDpi === null && $bestUnder['dpi'] === 200 && $bestUnder['size'] < (int) ($targetBytes * 0.92)) {
+            $failedHighDpi = null;
+            foreach (self::HIGH_DPI_TIERS as $highDpi) {
+                if ($this->isBudgetExceeded()) {
+                    break;
+                }
+                $res = $this->searchDpiTier(
+                    $inputPath,
+                    $workDir,
+                    $highDpi,
+                    $qMin,
+                    $qMax,
+                    $targetBytes,
+                    $bestUnder,
+                    $smallestOverall,
+                    $prefix
+                );
+                if ($res['reached']) {
+                    $lastFailedDpi = $failedHighDpi;
+                    break;
+                }
+                $failedHighDpi = $highDpi;
+            }
+        }
+
+        // Binary search intermediate DPIs between the passing DPI and the lowest failing DPI.
+        if (
+            $lastFailedDpi !== null
+            && $bestUnder['dpi'] !== null
+            && $bestUnder['size'] < (int) ($targetBytes * 0.92)
+            && ($lastFailedDpi - $bestUnder['dpi']) >= 8
+        ) {
+            $lowDpi = $bestUnder['dpi'] + 1;
+            $highDpi = $lastFailedDpi - 1;
+
+            for ($iter = 0; $iter < self::DPI_BINARY_SEARCH_MAX_ITERS; $iter++) {
+                if ($this->isBudgetExceeded() || $lowDpi > $highDpi || ($highDpi - $lowDpi) < 4) {
+                    break;
+                }
+
+                $midDpi = intdiv($lowDpi + $highDpi, 2);
+                $res = $this->searchDpiTier(
+                    $inputPath,
+                    $workDir,
+                    $midDpi,
+                    $qMin,
+                    $qMax,
+                    $targetBytes,
+                    $bestUnder,
+                    $smallestOverall,
+                    $prefix . '_mid'
+                );
+
+                if ($res['reached']) {
+                    $lowDpi = $midDpi + 1;
+                    if ($bestUnder['size'] >= (int) ($targetBytes * 0.95)) {
+                        break;
+                    }
+                } else {
+                    $highDpi = $midDpi - 1;
+                }
+            }
+        }
+
+        // If still under target at the winning DPI, check whether AutoFilter (without forced JPEG)
+        // preserves sharper edges while staying within targetBytes.
+        if (
+            $bestUnder['dpi'] !== null
+            && $bestUnder['size'] < (int) ($targetBytes * 0.95)
+            && !$this->isBudgetExceeded()
+        ) {
+            $auto = $this->runCompressionAttempt(
+                $inputPath,
+                $workDir,
+                "{$prefix}_{$bestUnder['dpi']}_auto",
+                $bestUnder['dpi'],
+                null,
+                false
+            );
+            if ($auto !== null) {
+                $this->updateCandidates($auto, $targetBytes, $bestUnder, $smallestOverall);
+            }
+        }
     }
 
     /**
@@ -306,10 +687,17 @@ final class PdfCompressor
             throw new InvalidArgumentException('Uploaded file could not be read.');
         }
 
-        $finfo = new finfo(FILEINFO_MIME_TYPE);
-        $mime = $finfo->file($inputPath);
-        if (!in_array($mime, ['application/pdf', 'application/x-pdf'], true)) {
-            throw new InvalidArgumentException('Invalid file type. Please upload a genuine PDF file.');
+        if (class_exists('finfo')) {
+            $finfo = new finfo(FILEINFO_MIME_TYPE);
+            $mime = $finfo->file($inputPath);
+            if (!in_array($mime, ['application/pdf', 'application/x-pdf'], true)) {
+                throw new InvalidArgumentException('Invalid file type. Please upload a genuine PDF file.');
+            }
+        } elseif (function_exists('mime_content_type')) {
+            $mime = @mime_content_type($inputPath);
+            if (is_string($mime) && !in_array($mime, ['application/pdf', 'application/x-pdf'], true)) {
+                throw new InvalidArgumentException('Invalid file type. Please upload a genuine PDF file.');
+            }
         }
 
         $handle = @fopen($inputPath, 'rb');
@@ -343,7 +731,7 @@ final class PdfCompressor
     private function validateWithGhostscript(string $pdfPath, ?string &$errorDetail = null): bool
     {
         $cmd = [
-            self::GS_BINARY,
+            self::requireGhostscriptBinary(),
             '-sDEVICE=nullpage',
             '-dBATCH',
             '-dNOPAUSE',
@@ -378,13 +766,14 @@ final class PdfCompressor
         string $workDir,
         string $label,
         ?int $dpi,
-        ?float $qFactor
+        ?float $qFactor,
+        bool $forceJpeg = true
     ): ?array {
         $this->attemptCounter++;
         $outPath = $workDir . DIRECTORY_SEPARATOR . sprintf('attempt_%02d.pdf', $this->attemptCounter);
 
         $cmd = [
-            self::GS_BINARY,
+            self::requireGhostscriptBinary(),
             '-sDEVICE=pdfwrite',
             '-dCompatibilityLevel=1.4',
             '-dNOPAUSE',
@@ -398,21 +787,16 @@ final class PdfCompressor
             '-dUseFlateCompression=true',
         ];
 
-        if ($dpi === null || $qFactor === null) {
+        if ($dpi === null) {
             // Lossless structural optimization pass.
             $cmd[] = '-dDownsampleColorImages=false';
             $cmd[] = '-dDownsampleGrayImages=false';
             $cmd[] = '-dDownsampleMonoImages=false';
             $cmd[] = '-sOutputFile=' . $outPath;
         } else {
-            $monoDpi = max(150, min(600, $dpi * 2));
-            $qFormatted = sprintf('%.3f', $qFactor);
-            $distillerPs = sprintf(
-                '<< /ColorImageDict << /QFactor %s /Blend 1 /HSamples [2 1 1 2] /VSamples [2 1 1 2] >> '
-                . '/GrayImageDict << /QFactor %s /Blend 1 /HSamples [2 1 1 2] /VSamples [2 1 1 2] >> >> setdistillerparams',
-                $qFormatted,
-                $qFormatted
-            );
+            $monoDpi = $dpi < 72
+                ? max(36, min(600, $dpi * 2))
+                : max(150, min(600, $dpi * 2));
 
             $cmd[] = '-dDownsampleColorImages=true';
             $cmd[] = '-dColorImageDownsampleType=/Bicubic';
@@ -426,13 +810,27 @@ final class PdfCompressor
             $cmd[] = '-dMonoImageDownsampleType=/Subsample';
             $cmd[] = '-dMonoImageDownsampleThreshold=1.0';
             $cmd[] = '-dMonoImageResolution=' . $monoDpi;
-            $cmd[] = '-dAutoFilterColorImages=false';
-            $cmd[] = '-dColorImageFilter=/DCTEncode';
-            $cmd[] = '-dAutoFilterGrayImages=false';
-            $cmd[] = '-dGrayImageFilter=/DCTEncode';
-            $cmd[] = '-sOutputFile=' . $outPath;
-            $cmd[] = '-c';
-            $cmd[] = $distillerPs;
+
+            if ($forceJpeg && $qFactor !== null) {
+                $qFormatted = sprintf('%.3f', $qFactor);
+                $distillerPs = sprintf(
+                    '<< /ColorImageDict << /QFactor %s /Blend 1 /HSamples [2 1 1 2] /VSamples [2 1 1 2] >> '
+                    . '/GrayImageDict << /QFactor %s /Blend 1 /HSamples [2 1 1 2] /VSamples [2 1 1 2] >> >> setdistillerparams',
+                    $qFormatted,
+                    $qFormatted
+                );
+                $cmd[] = '-dAutoFilterColorImages=false';
+                $cmd[] = '-dColorImageFilter=/DCTEncode';
+                $cmd[] = '-dAutoFilterGrayImages=false';
+                $cmd[] = '-dGrayImageFilter=/DCTEncode';
+                $cmd[] = '-sOutputFile=' . $outPath;
+                $cmd[] = '-c';
+                $cmd[] = $distillerPs;
+            } else {
+                $cmd[] = '-dAutoFilterColorImages=true';
+                $cmd[] = '-dAutoFilterGrayImages=true';
+                $cmd[] = '-sOutputFile=' . $outPath;
+            }
         }
 
         $cmd[] = '-f';
@@ -492,17 +890,12 @@ final class PdfCompressor
 
         if ($gap <= self::MAX_TRAILING_EOF_PADDING) {
             // Small padding after %%EOF keeps %%EOF within the last 1024 bytes (ISO 32000-1 safe).
-            $padding = ($gap === 1) ? "\n" : str_repeat(' ', $gap - 1) . "\n";
+            $padding = $this->buildWhitespacePadding($gap);
             $paddedData = $data . $padding;
         } else {
-            // For larger gaps (e.g., between discrete JPEG quantization steps), only pad up to
-            // the safe cap and insert whitespace right before `startxref` so xref offsets stay valid
+            // Insert whitespace right before `startxref` so xref offsets stay valid
             // and both `startxref` and `%%EOF` remain at the very end of the file.
-            $maxAllowed = min(
-                self::MAX_PRE_STARTXREF_PADDING_BYTES,
-                (int) floor($targetBytes * self::MAX_PRE_STARTXREF_PADDING_RATIO)
-            );
-            if ($gap > $maxAllowed) {
+            if ($gap > self::MAX_PRE_STARTXREF_PADDING_BYTES) {
                 return null;
             }
 
@@ -512,7 +905,7 @@ final class PdfCompressor
                 return null;
             }
 
-            $padding = ($gap === 1) ? "\n" : str_repeat(' ', $gap - 1) . "\n";
+            $padding = $this->buildWhitespacePadding($gap);
             $paddedData = substr($data, 0, $startXrefPos) . $padding . substr($data, $startXrefPos);
         }
 
@@ -549,6 +942,324 @@ final class PdfCompressor
             'size' => $actualSize,
             'padded_bytes' => $gap,
         ];
+    }
+
+    /**
+     * Generates exactly $length bytes of harmless PDF whitespace (spaces and newlines).
+     */
+    private function buildWhitespacePadding(int $length): string
+    {
+        if ($length <= 1) {
+            return $length === 1 ? "\n" : '';
+        }
+
+        $lineLen = 128; // 127 spaces + "\n"
+        $fullLines = intdiv($length, $lineLen);
+        $remainder = $length % $lineLen;
+
+        $out = $fullLines > 0 ? str_repeat(str_repeat(' ', $lineLen - 1) . "\n", $fullLines) : '';
+        if ($remainder === 1) {
+            $out .= "\n";
+        } elseif ($remainder > 1) {
+            $out .= str_repeat(' ', $remainder - 1) . "\n";
+        }
+
+        return $out;
+    }
+
+    /**
+     * Rasterizes PDF pages via Ghostscript JPEG/grayscale-JPEG devices and wraps them into a PDF.
+     * Used only after user confirmation when vector/font/pdfwrite passes still exceed $targetBytes.
+     *
+     * @param array{path: string, size: int, dpi: ?int, qfactor: ?float, label: string}|null $bestUnder
+     * @param array{path: string, size: int, dpi: ?int, qfactor: ?float, label: string}|null $smallestOverall
+     */
+    private function searchRasterizedCompression(
+        string $inputPath,
+        string $workDir,
+        int $targetBytes,
+        ?array &$bestUnder,
+        ?array &$smallestOverall
+    ): void {
+        $colorPlans = [
+            ['dpi' => 50, 'q' => 35],
+            ['dpi' => 36, 'q' => 25],
+            ['dpi' => 24, 'q' => 18],
+            ['dpi' => 15, 'q' => 12],
+        ];
+
+        $grayPlans = [
+            ['dpi' => 36, 'q' => 25],
+            ['dpi' => 24, 'q' => 18],
+            ['dpi' => 15, 'q' => 12],
+            ['dpi' => 12, 'q' => 8],
+            ['dpi' => 8,  'q' => 5],
+            ['dpi' => 6,  'q' => 3],
+            ['dpi' => 4,  'q' => 1],
+        ];
+
+        foreach ([['jpeg', $colorPlans, 80], ['jpeggray', $grayPlans, 75]] as [$device, $plans, $maxQ]) {
+            foreach ($plans as $plan) {
+                if ($this->isBudgetExceeded()) {
+                    return;
+                }
+
+                $dpi = $plan['dpi'];
+                $minQ = $plan['q'];
+
+                $probe = $this->runRasterizedAttempt($inputPath, $workDir, $device, $dpi, $minQ);
+                if ($probe === null) {
+                    continue;
+                }
+
+                $this->updateCandidates($probe, $targetBytes, $bestUnder, $smallestOverall);
+
+                if ($probe['size'] <= $targetBytes) {
+                    // Maximize JPEG quality at this DPI while remaining <= targetBytes.
+                    $lowQ = $minQ;
+                    $highQ = $maxQ;
+                    for ($iter = 0; $iter < 4; $iter++) {
+                        if ($this->isBudgetExceeded() || ($highQ - $lowQ) < 4) {
+                            break;
+                        }
+                        $midQ = intdiv($lowQ + $highQ + 1, 2);
+                        $cand = $this->runRasterizedAttempt($inputPath, $workDir, $device, $dpi, $midQ);
+                        if ($cand === null) {
+                            break;
+                        }
+                        $this->updateCandidates($cand, $targetBytes, $bestUnder, $smallestOverall);
+                        if ($cand['size'] <= $targetBytes) {
+                            $lowQ = $midQ;
+                            if (($targetBytes - $cand['size']) <= 512) {
+                                break;
+                            }
+                        } else {
+                            $highQ = $midQ - 1;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * Renders every page of $inputPath to JPEG using Ghostscript and assembles a compact PDF.
+     *
+     * @return array{path: string, size: int, dpi: ?int, qfactor: ?float, label: string}|null
+     */
+    private function runRasterizedAttempt(
+        string $inputPath,
+        string $workDir,
+        string $device,
+        int $dpi,
+        int $jpegQuality
+    ): ?array {
+        $this->attemptCounter++;
+        $pageDir = $workDir . DIRECTORY_SEPARATOR . sprintf('rast_%02d', $this->attemptCounter);
+        if (!is_dir($pageDir) && !@mkdir($pageDir, 0700, true)) {
+            return null;
+        }
+
+        $outPath = $workDir . DIRECTORY_SEPARATOR . sprintf('attempt_%02d.pdf', $this->attemptCounter);
+        $pagePattern = $pageDir . DIRECTORY_SEPARATOR . 'page_%04d.jpg';
+
+        try {
+            $cmd = [
+                self::requireGhostscriptBinary(),
+                '-sDEVICE=' . $device,
+                '-dNOPAUSE',
+                '-dBATCH',
+                '-dQUIET',
+                '-dSAFER',
+                '-r' . $dpi,
+                '-dJPEGQ=' . $jpegQuality,
+                '-sOutputFile=' . $pagePattern,
+                '-f',
+                $inputPath,
+            ];
+
+            $proc = self::runProcess($cmd, self::PROCESS_TIMEOUT_SECONDS);
+            if ($proc['exit_code'] !== 0) {
+                return null;
+            }
+
+            $jpgFiles = glob($pageDir . DIRECTORY_SEPARATOR . 'page_*.jpg') ?: [];
+            if ($jpgFiles === []) {
+                return null;
+            }
+            sort($jpgFiles, SORT_NATURAL);
+
+            if (!$this->buildPdfFromJpegs($jpgFiles, $dpi, $outPath)) {
+                @unlink($outPath);
+                return null;
+            }
+
+            $size = filesize($outPath);
+            if ($size === false || $size <= 0) {
+                @unlink($outPath);
+                return null;
+            }
+
+            $label = sprintf('rast_%s_r%d_q%d', $device, $dpi, $jpegQuality);
+            $entry = [
+                'path' => $outPath,
+                'size' => $size,
+                'dpi' => $dpi,
+                'qfactor' => null,
+                'label' => $label,
+            ];
+
+            $this->attempts[] = [
+                'attempt' => $this->attemptCounter,
+                'dpi' => $dpi,
+                'qfactor' => null,
+                'size' => $size,
+                'label' => $label,
+            ];
+
+            return $entry;
+        } finally {
+            foreach (glob($pageDir . DIRECTORY_SEPARATOR . '*') ?: [] as $tmpFile) {
+                @unlink($tmpFile);
+            }
+            @rmdir($pageDir);
+        }
+    }
+
+    /**
+     * Streams JPEG page files into a valid PDF document with /DCTDecode image XObjects.
+     *
+     * @param array<int, string> $jpgFiles
+     */
+    private function buildPdfFromJpegs(array $jpgFiles, int $dpi, string $outPath): bool
+    {
+        $pageMeta = [];
+        foreach ($jpgFiles as $jpgPath) {
+            $info = @getimagesize($jpgPath);
+            if (!is_array($info) || ($info[2] ?? 0) !== IMAGETYPE_JPEG) {
+                return false;
+            }
+            $widthPx = (int) ($info[0] ?? 0);
+            $heightPx = (int) ($info[1] ?? 0);
+            $imgSize = filesize($jpgPath);
+            if ($widthPx <= 0 || $heightPx <= 0 || $imgSize === false || $imgSize <= 0) {
+                return false;
+            }
+            $channels = (int) ($info['channels'] ?? 3);
+            $pageMeta[] = [
+                'path' => $jpgPath,
+                'width_px' => $widthPx,
+                'height_px' => $heightPx,
+                'color_space' => $channels === 1 ? '/DeviceGray' : '/DeviceRGB',
+                'length' => $imgSize,
+            ];
+        }
+
+        $fp = @fopen($outPath, 'wb');
+        if ($fp === false) {
+            return false;
+        }
+
+        try {
+            $offsets = [];
+            fwrite($fp, "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+            $pageCount = count($pageMeta);
+            $kidsRefs = [];
+            for ($i = 0; $i < $pageCount; $i++) {
+                $kidsRefs[] = (3 + ($i * 3)) . ' 0 R';
+            }
+
+            // Object 1: Catalog
+            $offsets[1] = ftell($fp);
+            fwrite($fp, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+            // Object 2: Pages
+            $offsets[2] = ftell($fp);
+            fwrite($fp, "2 0 obj\n<< /Type /Pages /Kids [" . implode(' ', $kidsRefs) . "] /Count {$pageCount} >>\nendobj\n");
+
+            foreach ($pageMeta as $i => $page) {
+                $pageObj = 3 + ($i * 3);
+                $contentObj = $pageObj + 1;
+                $imageObj = $pageObj + 2;
+
+                $pageW = round(($page['width_px'] * 72.0) / $dpi, 2);
+                $pageH = round(($page['height_px'] * 72.0) / $dpi, 2);
+                $streamContent = sprintf("q %.2F 0 0 %.2F 0 0 cm /Im0 Do Q\n", $pageW, $pageH);
+
+                // Page object
+                $offsets[$pageObj] = ftell($fp);
+                fwrite(
+                    $fp,
+                    sprintf(
+                        "%d 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2F %.2F] "
+                        . "/Resources << /ProcSet [/PDF /ImageB /ImageC /ImageI] /XObject << /Im0 %d 0 R >> >> "
+                        . "/Contents %d 0 R >>\nendobj\n",
+                        $pageObj,
+                        $pageW,
+                        $pageH,
+                        $imageObj,
+                        $contentObj
+                    )
+                );
+
+                // Page content stream
+                $offsets[$contentObj] = ftell($fp);
+                fwrite(
+                    $fp,
+                    sprintf(
+                        "%d 0 obj\n<< /Length %d >>\nstream\n%s\nendstream\nendobj\n",
+                        $contentObj,
+                        strlen($streamContent),
+                        $streamContent
+                    )
+                );
+
+                // Image XObject
+                $offsets[$imageObj] = ftell($fp);
+                fwrite(
+                    $fp,
+                    sprintf(
+                        "%d 0 obj\n<< /Type /XObject /Subtype /Image /Width %d /Height %d "
+                        . "/ColorSpace %s /BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n",
+                        $imageObj,
+                        $page['width_px'],
+                        $page['height_px'],
+                        $page['color_space'],
+                        $page['length']
+                    )
+                );
+
+                $imgFp = @fopen($page['path'], 'rb');
+                if ($imgFp === false) {
+                    return false;
+                }
+                $copied = stream_copy_to_stream($imgFp, $fp);
+                fclose($imgFp);
+                if ($copied !== $page['length']) {
+                    return false;
+                }
+                fwrite($fp, "\nendstream\nendobj\n");
+            }
+
+            $totalObjects = 2 + ($pageCount * 3);
+            $xrefOffset = ftell($fp);
+            fwrite($fp, "xref\n0 " . ($totalObjects + 1) . "\n");
+            fwrite($fp, "0000000000 65535 f \n");
+            for ($obj = 1; $obj <= $totalObjects; $obj++) {
+                fwrite($fp, sprintf("%010d 00000 n \n", $offsets[$obj]));
+            }
+
+            fwrite(
+                $fp,
+                "trailer\n<< /Size " . ($totalObjects + 1) . " /Root 1 0 R >>\nstartxref\n{$xrefOffset}\n%%EOF\n"
+            );
+
+            return true;
+        } finally {
+            fclose($fp);
+        }
     }
 
     /**
@@ -612,7 +1323,8 @@ final class PdfCompressor
         string $status,
         string $statusLabel,
         string $message,
-        int $paddedBytes
+        int $paddedBytes,
+        bool $readabilityHampered
     ): array {
         $compressionPercent = $originalSize > 0
             ? round((($originalSize - $finalSize) / $originalSize) * 100, 2)
@@ -627,6 +1339,7 @@ final class PdfCompressor
             'status_label' => $statusLabel,
             'message' => $message,
             'exact_match' => ($finalSize === $targetBytes),
+            'readability_hampered' => $readabilityHampered,
             'padded_bytes' => $paddedBytes,
             'compression_percent' => $compressionPercent,
             'attempts_count' => count($this->attempts),
@@ -642,8 +1355,9 @@ final class PdfCompressor
      */
     private static function runProcess(array $command, int $timeoutSeconds): array
     {
+        $nullDevice = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
         $descriptors = [
-            0 => ['file', '/dev/null', 'r'],
+            0 => ['file', $nullDevice, 'r'],
             1 => ['pipe', 'w'],
             2 => ['pipe', 'w'],
         ];
